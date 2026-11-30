@@ -2,7 +2,9 @@ from __future__ import annotations
 
 from functools import lru_cache
 
-from pydantic import Field, field_validator
+import re
+
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -12,6 +14,9 @@ class Settings(BaseSettings):
     app_name: str = "CloudOps AI"
     environment: str = Field(default="development", description="development | test | production")
     database_url: str = "postgresql+psycopg://localhost:5432/cloudops_ai"
+    # Optional: keep this app's tables in their own Postgres schema (sets search_path). docker-entrypoint.sh
+    # creates the schema on start. Handy when one database is shared, e.g. a PaaS free tier.
+    database_schema: str | None = None
 
     # Security
     jwt_secret: str = Field(default="", description="HS256 signing key; required (min 32 chars)")
@@ -59,6 +64,29 @@ class Settings(BaseSettings):
     # Observability
     otel_exporter_otlp_endpoint: str | None = None
     log_level: str = "INFO"
+
+    @field_validator("database_url")
+    @classmethod
+    def _psycopg_driver(cls, v: str) -> str:
+        """PaaS hosts hand out postgres:// or postgresql:// URLs; this app uses psycopg 3."""
+        for prefix in ("postgres://", "postgresql://"):
+            if v.startswith(prefix):
+                return "postgresql+psycopg://" + v[len(prefix):]
+        return v
+
+    @field_validator("database_schema")
+    @classmethod
+    def _schema_name(cls, v: str | None) -> str | None:
+        if v and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", v):
+            raise ValueError("DATABASE_SCHEMA must be a plain identifier")
+        return v or None
+
+    @model_validator(mode="after")
+    def _apply_schema(self) -> "Settings":
+        if self.database_schema and "search_path" not in self.database_url:
+            sep = "&" if "?" in self.database_url else "?"
+            self.database_url = f"{self.database_url}{sep}options=-csearch_path%3D{self.database_schema}"
+        return self
 
     @field_validator("jwt_secret")
     @classmethod
